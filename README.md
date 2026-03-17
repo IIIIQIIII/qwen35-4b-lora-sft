@@ -92,18 +92,21 @@ gradient_checkpointing: true
 
 ## Training Metrics
 
-| Step | Loss | PPL | Epoch | LR |
-|------|------|-----|-------|-----|
-| eval (init) | 0.9654 | 2.626 | 0 | — |
-| 10 | 1.017 | 2.764 | 0.010 | 6.2e-6 |
-| 20 | 0.912 | 2.490 | 0.021 | 1.3e-5 |
-| 30 | 0.879 | 2.409 | 0.031 | 2.0e-5 |
-| 50 | 0.822 | 2.274 | 0.051 | 3.4e-5 |
-| 60 | 0.820 | 2.270 | 0.062 | 4.1e-5 |
-| 70 | 0.718 | 2.050 | 0.072 | 4.8e-5 |
-| 90 | 0.854 | 2.348 | 0.093 | 6.1e-5 |
+| Step | Train Loss | Eval Loss | Epoch | LR |
+|------|-----------|-----------|-------|-----|
+| eval (init) | — | 0.9654 | 0 | — |
+| 10 | 1.017 | — | 0.010 | 6.2e-6 |
+| 20 | 0.912 | — | 0.021 | 1.3e-5 |
+| 30 | 0.879 | — | 0.031 | 2.0e-5 |
+| 50 | 0.822 | — | 0.051 | 3.4e-5 |
+| 70 | 0.718 | — | 0.072 | 4.8e-5 |
+| 971 (epoch 1) | ~0.65 | **0.787** | 1.0 | ~5e-5 |
+| 1942 (epoch 2) | ~0.60 | 0.823 | 2.0 | ~2e-5 |
+| 2913 (epoch 3) | ~0.57 | 0.871 | 3.0 | ~0 |
 
-Loss shows clear downward trend in the warmup phase. Training runs **2913 total steps** across 3 epochs at ~3.7 it/s.
+Training ran **2913 total steps** across 3 epochs at ~3.7 it/s. **Best checkpoint: step 971 (epoch 1.0, eval_loss=0.787)**. Eval loss increased after epoch 1, indicating mild overfitting on 14.5k samples — consistent with fine-tuning on a single data chunk.
+
+**Best checkpoint**: [FutureMa/qwen35-4b-lora-sft](https://huggingface.co/FutureMa/qwen35-4b-lora-sft) (uploaded to HuggingFace)
 
 **Memory profile**:
 - Model load: ~19.4 GB
@@ -150,8 +153,25 @@ flash-linear-attention: 0.4.1
 └── train_qwen35_4b_lora128.yaml    # Axolotl training config
 ```
 
+## Model Weights
+
+The best checkpoint (epoch 1, eval_loss=0.787) is available on HuggingFace:
+
+**[FutureMa/qwen35-4b-lora-sft](https://huggingface.co/FutureMa/qwen35-4b-lora-sft)**
+
+Load with:
+```python
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-4B", torch_dtype="bfloat16")
+model = PeftModel.from_pretrained(base, "FutureMa/qwen35-4b-lora-sft")
+tokenizer = AutoTokenizer.from_pretrained("FutureMa/qwen35-4b-lora-sft")
+```
+
 ## References
 
+- [Trained model weights](https://huggingface.co/FutureMa/qwen35-4b-lora-sft) — HuggingFace
 - [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)
 - [Step-3.5-Flash-SFT dataset](https://huggingface.co/datasets/stepfun-ai/Step-3.5-Flash-SFT)
 - [SteptronOSS](https://github.com/stepfun-ai/SteptronOss) — StepFun's official training framework
