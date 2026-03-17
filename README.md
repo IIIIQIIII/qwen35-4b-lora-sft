@@ -145,12 +145,64 @@ transformers: 5.x
 flash-linear-attention: 0.4.1
 ```
 
+## Inference Comparison: Base vs Fine-tuned
+
+Post-training evaluation comparing the base model (`Qwen/Qwen3.5-4B`) against the fine-tuned adapter (`FutureMa/qwen35-4b-lora-sft`) on two task types.
+
+### Inference Setup (torch 2.8 + CUDA 12.8 specific)
+
+Two issues arise when running inference on this environment that don't affect training:
+
+**1. fla triton kernel fails** — `get_available_device()` returns `'cpu'` because triton can't initialize without a C compiler on PATH. Fix:
+```bash
+export CC=/usr/bin/gcc
+```
+
+**2. `chunk_gated_delta_rule` still invoked** — even with `CC` set, the triton path may be unreliable. Force pure-PyTorch GatedDeltaNet by patching before model load:
+```python
+import transformers.models.qwen3_5.modeling_qwen3_5 as _qwen_mod
+_qwen_mod.chunk_gated_delta_rule = None
+_qwen_mod.fused_recurrent_gated_delta_rule = None
+_qwen_mod.causal_conv1d_fn = None
+_qwen_mod.causal_conv1d_update = None
+_qwen_mod.is_fast_path_available = False
+```
+This forces the model to use `torch_chunk_gated_delta_rule` (pure PyTorch), which is slower but works correctly.
+
+### Task 1: General Knowledge (lambda function in Python)
+
+- **Result**: Both models produced **identical outputs**, word-for-word.
+- **Why**: This task is out-of-distribution for the fine-tuning data. The base model already answers it well, and with greedy decoding (`do_sample=False`) the LoRA delta is too small to shift any token choice.
+- **Takeaway**: Fine-tuning on agent/code data doesn't degrade existing general knowledge.
+
+### Task 2: Code Debugging (find_pairs bug fix)
+
+**Prompt**: Debug a buggy Python function that produces duplicate pairs, identify all bugs, fix it, write tests.
+**Generation**: `temperature=0.7, repetition_penalty=1.1, top_p=0.9`
+
+| | Base Model | Fine-tuned |
+|---|---|---|
+| Bug identification | ✅ Correct (2 bugs) | ✅ Correct (2 bugs) |
+| Fix approach | O(n²) nested loop with `sorted()` + `set` | **O(n) hash set** (`seen` + complement lookup) |
+| Solution quality | Correct but suboptimal | More algorithmically optimal |
+| Test coverage | ~2 cases (truncated) | **7 cases** (empty list, negatives, zeros, duplicates) |
+| Output structure | Verbose, two alternative solutions | Concise, single best solution |
+
+**Key difference**: The fine-tuned model immediately proposed the O(n) complement-lookup algorithm — a pattern common in high-quality coding datasets — while the base model defaulted to the more straightforward O(n²) fix. Test coverage was also notably more systematic in the fine-tuned output.
+
+### Caveats
+
+- The coding task was **custom-written** (not from the training set), but is in-distribution style-wise (Step-3.5-Flash-SFT contains many code debugging samples)
+- With only 14.5k training samples (1 chunk), behavioral differences are subtle; they become more pronounced with sampling enabled
+- Greedy decoding (`do_sample=False`) tends to make both models converge to the same output — sampling is needed to reveal LoRA's influence on the output distribution
+
 ## File Structure
 
 ```
 .
 ├── README.md
-└── train_qwen35_4b_lora128.yaml    # Axolotl training config
+├── SCALE_TO_8GPU.md               # 8×H100 full dataset training plan
+└── train_qwen35_4b_lora128.yaml   # Axolotl training config (single H100)
 ```
 
 ## Model Weights
