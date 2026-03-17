@@ -1,0 +1,159 @@
+# Qwen3.5-4B LoRA Fine-tuning on Step-3.5-Flash-SFT
+
+Fine-tuning **Qwen3.5-4B** with **LoRA r=128** on StepFun's agent/reasoning SFT dataset using [Axolotl](https://github.com/axolotl-ai-cloud/axolotl) on a single NVIDIA H100 PCIe 80GB.
+
+## Overview
+
+This experiment validates whether a single H100 can efficiently fine-tune Qwen3.5-4B on general agent/coding/reasoning data that the base model has never seen before, using a large LoRA rank to compensate for the domain gap.
+
+## Hardware
+
+| Item | Spec |
+|------|------|
+| GPU | NVIDIA H100 PCIe |
+| VRAM | 80 GB |
+| Peak VRAM used | ~23.8 GB (29%) |
+| System RAM | ~178 GB |
+| Storage | 738 GB NVMe (`/ephemeral`) |
+
+## Model
+
+**[Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)**
+
+| Property | Value |
+|----------|-------|
+| Parameters | 4B |
+| Architecture | Hybrid: GatedDeltaNet (linear attn) + Gated Attention (full attn) |
+| Hidden dim | 2560 |
+| Layers | 32 (pattern: 3× linear → 1× full attn, repeated 8×) |
+| Context length | 262,144 (native) |
+| Type | Early-fusion VLM (image + text) |
+
+> **Key architectural note**: Qwen3.5 is NOT a standard Transformer. It uses a hybrid layout where every 4th layer is a standard Gated Attention (with MRoPE), and the other 3 are GatedDeltaNet linear attention layers. This requires `flash-linear-attention` library for efficient packing.
+
+## Dataset
+
+**[stepfun-ai/Step-3.5-Flash-SFT](https://huggingface.co/datasets/stepfun-ai/Step-3.5-Flash-SFT)**
+
+| Property | Value |
+|----------|-------|
+| Total size | ~245 GB |
+| Total samples | ~1.82M conversations |
+| Format | JSON, `conversations` field with `role`/`content` |
+| Domains | Code, reasoning, agent, math, general |
+| Languages | Multilingual |
+
+**This experiment uses**: `chunk_0.json` (1 of 100 chunks), ~18,195 raw samples → **14,573 after filtering** sequences > 4096 tokens.
+
+**Why large LoRA is needed**: The base model was pre-trained without exposure to agent/tool-use data. Standard r=16–32 is insufficient to inject new behavioral patterns — r=128 provides enough capacity to learn the input distribution from scratch while keeping the base weights intact.
+
+## Training Configuration
+
+```yaml
+base_model: Qwen/Qwen3.5-4B
+chat_template: qwen3_5
+
+# LoRA - large rank for cold-start agent domain
+adapter: lora
+lora_r: 128
+lora_alpha: 256
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - down_proj
+  - up_proj
+  # Qwen3.5-specific: GatedDeltaNet linear attention layers
+  - linear_attn.in_proj_qkv
+  - linear_attn.in_proj_z
+  - linear_attn.out_proj
+
+# Training
+micro_batch_size: 1          # required by sample_packing
+gradient_accumulation_steps: 4
+num_epochs: 3
+optimizer: adamw_torch
+learning_rate: 1e-4
+lr_scheduler: cosine
+warmup_ratio: 0.05
+weight_decay: 0.01
+
+# Efficiency
+sequence_len: 4096
+sample_packing: true          # ~99.3% packing efficiency
+bf16: true
+tf32: true
+gradient_checkpointing: true
+```
+
+**Trainable parameters**: 195,559,424 / 4,734,824,960 = **4.13%**
+
+## Training Metrics
+
+| Step | Loss | PPL | Epoch | LR |
+|------|------|-----|-------|-----|
+| eval (init) | 0.9654 | 2.626 | 0 | — |
+| 10 | 1.017 | 2.764 | 0.010 | 6.2e-6 |
+| 20 | 0.912 | 2.490 | 0.021 | 1.3e-5 |
+| 30 | 0.879 | 2.409 | 0.031 | 2.0e-5 |
+| 50 | 0.822 | 2.274 | 0.051 | 3.4e-5 |
+| 60 | 0.820 | 2.270 | 0.062 | 4.1e-5 |
+| 70 | 0.718 | 2.050 | 0.072 | 4.8e-5 |
+| 90 | 0.854 | 2.348 | 0.093 | 6.1e-5 |
+
+Loss shows clear downward trend in the warmup phase. Training runs **2913 total steps** across 3 epochs at ~3.7 it/s.
+
+**Memory profile**:
+- Model load: ~19.4 GB
+- During training: ~23.8 GB
+- Reserved: ~26.5 GB
+
+## Key Engineering Challenges
+
+### 1. Qwen3.5 VLM Processor vs. Text-only Training
+Qwen3.5-4B is a VLM (`Qwen3_5ForConditionalGeneration`). Axolotl auto-detects it as multimodal and attempts to load `AutoProcessor`, which internally instantiates `Qwen3VLVideoProcessor` — requiring `torchvision`. Since we're doing text-only SFT:
+- **Fix**: Patched axolotl's `config/__init__.py` to respect `is_multimodal: false` in yaml
+- **Fix**: Created a minimal `torchvision` stub satisfying transformers' import-time checks
+
+### 2. torch 2.8 + CUDA 12.8 Compatibility
+The system ships with a very new stack (torch 2.8.0+cu128). `flash-attn` has no prebuilt wheels for this environment.
+- **Fix**: Used PyTorch's built-in SDPA (`sdp_attention: true`) which natively uses FlashAttention kernels on H100
+- `flash-linear-attention` (0.4.1) installed successfully — handles GatedDeltaNet layers
+
+### 3. Sample Packing with Qwen3.5 MRoPE
+Qwen3.5 uses 3D Multi-modal Rotary Position Embeddings. Sample packing requires the `flash-linear-attention` kernel to handle variable-length sequences correctly via `cu_seqlens`.
+- **Fix**: `micro_batch_size: 1` (required for packed sequences with `cu_seqlens`)
+- Axolotl's Qwen3.5 monkeypatch applied automatically: `patch_qwen3_5_modeling_packing()`
+
+### 4. Dataset Format
+Step-3.5-Flash-SFT ships as JSON arrays (not JSONL). Arrow/PyArrow fails to infer schema from mixed-type metadata fields.
+- **Fix**: Converted to clean JSONL retaining only `role` + `content` per turn
+
+## Environment
+
+```
+Python:     3.12
+PyTorch:    2.8.0+cu128
+CUDA:       12.8
+Axolotl:    latest (from source)
+transformers: 5.x
+flash-linear-attention: 0.4.1
+```
+
+## File Structure
+
+```
+.
+├── README.md
+└── train_qwen35_4b_lora128.yaml    # Axolotl training config
+```
+
+## References
+
+- [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)
+- [Step-3.5-Flash-SFT dataset](https://huggingface.co/datasets/stepfun-ai/Step-3.5-Flash-SFT)
+- [SteptronOSS](https://github.com/stepfun-ai/SteptronOss) — StepFun's official training framework
+- [Axolotl](https://github.com/axolotl-ai-cloud/axolotl) — fine-tuning framework used
+- [flash-linear-attention](https://github.com/sustcsonglin/flash-linear-attention) — GatedDeltaNet kernel

@@ -1,0 +1,56 @@
+base_model: /ephemeral/models/Qwen3.5-4B
+
+strict: false
+is_multimodal: false
+
+chat_template: qwen3_5
+datasets:
+  - path: /ephemeral/train_data.jsonl
+    ds_type: json
+    type: chat_template
+    field_messages: conversations
+
+val_set_size: 0.05
+output_dir: /ephemeral/outputs/qwen35-4b-lora128
+dataset_prepared_path: /ephemeral/outputs/prepared_data
+
+sequence_len: 4096
+sample_packing: true
+
+adapter: lora
+lora_r: 128
+lora_alpha: 256
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - down_proj
+  - up_proj
+  # Qwen3.5 GatedDeltaNet linear attention - critical for agent reasoning
+  - linear_attn.in_proj_qkv
+  - linear_attn.in_proj_z
+  - linear_attn.out_proj
+
+gradient_accumulation_steps: 4
+micro_batch_size: 1
+num_epochs: 3
+optimizer: adamw_torch
+lr_scheduler: cosine
+learning_rate: 1e-4
+
+bf16: true
+tf32: true
+
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+logging_steps: 10
+flash_attention: false
+sdp_attention: true
+
+warmup_ratio: 0.05
+evals_per_epoch: 2
+saves_per_epoch: 1
+weight_decay: 0.01
